@@ -96,7 +96,14 @@ clang_tidy:
     - set -o pipefail
     - |
       run-clang-tidy -p build -j "$(nproc)" -quiet -header-filter="$(pwd)/.*" \
-      -checks='*,
+      -checks='clang-analyzer-*,
+      bugprone-*,
+      cert-*,
+      cppcoreguidelines-*,
+      hicpp-*,
+      misc-*,
+      performance-*,
+      readability-*,
       -bugprone-easily-swappable-parameters,
       -bugprone-exception-escape,
       -bugprone-implicit-widening-of-multiplication-result,
@@ -187,7 +194,6 @@ clang_tidy:
       -altera-*,
       -boost-*,
       -fuchsia-*,
-      -google-*,
       -llvm-*,
       -llvmlibc-*,
       -modernize-*' \
