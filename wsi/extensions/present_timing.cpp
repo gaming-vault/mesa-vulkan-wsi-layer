@@ -52,7 +52,6 @@ wsi_ext_present_timing::wsi_ext_present_timing(const util::allocator &allocator,
    , m_time_domains(allocator)
    , m_device(layer::device_private_data::get(device))
    , m_queue(allocator)
-   , m_device_timestamp_cached(allocator)
    , m_queue_mutex()
    , m_scheduled_present_targets(allocator)
    , m_num_images(num_images)
@@ -163,25 +162,27 @@ VkResult wsi_ext_present_timing::write_pending_results()
    {
       if (slot.is_pending(VK_PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT_EXT))
       {
-         /* Resize cached device timestamp records to the number of images. */
-         if (!m_device_timestamp_cached.try_resize(m_num_images, 0ULL))
+         VkFence fence = m_queue_family_resources.m_fence[slot.m_queue_end_query_slot];
+         VkResult fence_res = m_device.disp.WaitForFences(m_device.device, 1u, &fence, VK_TRUE, uint64_t{ 0 });
+         if (fence_res == VK_TIMEOUT)
          {
-            return VK_ERROR_OUT_OF_HOST_MEMORY;
+            continue;
+         }
+         if (fence_res != VK_SUCCESS)
+         {
+            return fence_res;
          }
 
          uint64_t timestamp;
-         VkQueryResultFlags wait_for_result = WAIT_FOR_QUERY_RESULT_ENABLED ? VK_QUERY_RESULT_WAIT_BIT : 0;
          VkResult res = m_device.disp.GetQueryPoolResults(
-            m_device.device, m_queue_family_resources.m_query_pool, slot.m_image_index, 1u, sizeof(timestamp),
-            &timestamp, static_cast<VkDeviceSize>(0),
-            static_cast<VkQueryResultFlags>(VK_QUERY_RESULT_64_BIT | wait_for_result));
+            m_device.device, m_queue_family_resources.m_query_pool, slot.m_queue_end_query_slot, 1u, sizeof(timestamp),
+            &timestamp, static_cast<VkDeviceSize>(0), static_cast<VkQueryResultFlags>(VK_QUERY_RESULT_64_BIT));
          if (res != VK_SUCCESS && res != VK_NOT_READY)
          {
             return res;
          }
-         if (res == VK_SUCCESS && m_device_timestamp_cached[slot.m_image_index] != timestamp)
+         if (res == VK_SUCCESS)
          {
-            m_device_timestamp_cached[slot.m_image_index] = timestamp;
             slot.set_stage_timing(VK_PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT_EXT,
                                   ticks_to_ns(timestamp, m_timestamp_period));
          }
@@ -206,6 +207,17 @@ VkResult wsi_ext_present_timing::present_timing_queue_set_size(size_t queue_size
    {
       return VK_NOT_READY;
    }
+   if (is_present_stage_supported(VK_PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT_EXT) &&
+       queue_size > m_queue_family_resources.get_query_count())
+   {
+      if (present_timing_get_num_outstanding_results() != 0)
+      {
+         return VK_NOT_READY;
+      }
+      TRY_LOG_CALL(
+         m_queue_family_resources.init(m_device.get_best_queue_family_index(), static_cast<uint32_t>(queue_size)));
+   }
+
    /* A  vector is reserved with the updated size and the outstanding entries
     * are copied over. A vector resize is not used since the outstanding entries
     * are not sequential.
@@ -249,10 +261,10 @@ size_t wsi_ext_present_timing::present_timing_get_num_outstanding_results()
 }
 
 VkResult wsi_ext_present_timing::queue_submit_queue_end_timing(const layer::device_private_data &device, VkQueue queue,
-                                                               uint32_t image_index)
+                                                               uint32_t image_index, uint32_t query_slot)
 {
-   assert(image_index < m_queue_family_resources.m_command_buffer.size());
-   command_buffer_data command_buffer_data(&m_queue_family_resources.m_command_buffer[image_index], 1);
+   assert(query_slot < m_queue_family_resources.m_command_buffer.size());
+   command_buffer_data command_buffer_data(&m_queue_family_resources.m_command_buffer[query_slot], 1);
    VkSemaphore present_timing_semaphore = get_image_present_semaphore(image_index);
    queue_submit_semaphores present_timing_semaphores = {
       &present_timing_semaphore,
@@ -260,8 +272,35 @@ VkResult wsi_ext_present_timing::queue_submit_queue_end_timing(const layer::devi
       nullptr,
       0,
    };
-   TRY_LOG_CALL(sync_queue_submit(device, queue, VK_NULL_HANDLE, present_timing_semaphores, command_buffer_data));
+   VkFence fence = m_queue_family_resources.m_fence[query_slot];
+   TRY_LOG_CALL(m_device.disp.ResetFences(m_device.device, 1u, &fence));
+   TRY_LOG_CALL(sync_queue_submit(device, queue, fence, present_timing_semaphores, command_buffer_data));
    return VK_SUCCESS;
+}
+
+std::optional<uint32_t> wsi_ext_present_timing::find_available_queue_end_query_slot()
+{
+   for (uint32_t query_slot = 0; query_slot < m_queue_family_resources.get_query_count(); query_slot++)
+   {
+      bool used = false;
+
+      for (auto &slot : m_queue)
+      {
+         if (slot.m_queue_end_query_slot == query_slot &&
+             slot.is_pending(VK_PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT_EXT))
+         {
+            used = true;
+            break;
+         }
+      }
+
+      if (!used)
+      {
+         return query_slot;
+      }
+   }
+
+   return std::nullopt;
 }
 
 VkResult wsi_ext_present_timing::add_presentation_query_entry(VkQueue queue, uint64_t present_id, uint32_t image_index,
@@ -280,8 +319,21 @@ VkResult wsi_ext_present_timing::add_presentation_query_entry(VkQueue queue, uin
    {
       return VK_ERROR_PRESENT_TIMING_QUEUE_FULL_EXT;
    }
+   uint32_t queue_end_query_slot = swapchain_presentation_entry::INVALID_QUERY_SLOT;
+   if ((present_stage_queries & VK_PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT_EXT) &&
+       is_present_stage_supported(VK_PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT_EXT))
+   {
+      auto available_query_slot = find_available_queue_end_query_slot();
+      if (!available_query_slot.has_value())
+      {
+         return VK_ERROR_PRESENT_TIMING_QUEUE_FULL_EXT;
+      }
+      queue_end_query_slot = available_query_slot.value();
+   }
+
    wsi::swapchain_presentation_entry presentation_entry(target_time, present_stage_queries, present_id, image_index,
-                                                        m_device.get_best_queue_family_index(), stages_supported());
+                                                        m_device.get_best_queue_family_index(), queue_end_query_slot,
+                                                        stages_supported());
    if (!m_queue.try_push_back(std::move(presentation_entry)))
    {
       return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -289,7 +341,7 @@ VkResult wsi_ext_present_timing::add_presentation_query_entry(VkQueue queue, uin
    if ((present_stage_queries & VK_PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT_EXT) &&
        is_present_stage_supported(VK_PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT_EXT))
    {
-      TRY_LOG_CALL(queue_submit_queue_end_timing(m_device, queue, image_index));
+      TRY_LOG_CALL(queue_submit_queue_end_timing(m_device, queue, image_index, queue_end_query_slot));
    }
 
    return VK_SUCCESS;
@@ -461,12 +513,13 @@ VkResult wsi_ext_present_timing::physical_device_has_supported_queue_family(VkPh
 swapchain_presentation_entry::swapchain_presentation_entry(uint64_t target_time,
                                                            VkPresentStageFlagsEXT present_stage_queries,
                                                            uint64_t present_id, uint32_t image_index,
-                                                           uint32_t queue_family,
+                                                           uint32_t queue_family, uint32_t queue_end_query_slot,
                                                            VkPresentStageFlagsEXT stages_supported)
    : m_target_time(target_time)
    , m_target_stages(0)
    , m_present_id(present_id)
    , m_image_index(image_index)
+   , m_queue_end_query_slot(queue_end_query_slot)
    , m_num_present_stages(0)
    , m_queue_family(queue_family)
 {

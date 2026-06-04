@@ -110,6 +110,8 @@ struct swapchain_presentation_timing
  */
 struct swapchain_presentation_entry
 {
+   static constexpr uint32_t INVALID_QUERY_SLOT = UINT32_MAX;
+
    /**
     * Target time used in the present request.
     */
@@ -129,6 +131,11 @@ struct swapchain_presentation_entry
     * The image index of the entry in the swapchain.
     */
    uint32_t m_image_index{ 0 };
+
+   /**
+    * The query slot used to store VK_PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT_EXT timing.
+    */
+   uint32_t m_queue_end_query_slot{ INVALID_QUERY_SLOT };
 
    /**
     * The number of requested stages for this entry.
@@ -156,7 +163,8 @@ struct swapchain_presentation_entry
    std::optional<swapchain_presentation_timing> m_first_pixel_visible_timing;
 
    swapchain_presentation_entry(uint64_t target_time, VkPresentStageFlagsEXT present_stage_queries, uint64_t present_id,
-                                uint32_t image_index, uint32_t queue_family, VkPresentStageFlagsEXT stages_supported);
+                                uint32_t image_index, uint32_t queue_family, uint32_t queue_end_query_slot,
+                                VkPresentStageFlagsEXT stages_supported);
    swapchain_presentation_entry(swapchain_presentation_entry &&) noexcept = default;
    swapchain_presentation_entry &operator=(swapchain_presentation_entry &&) noexcept = default;
 
@@ -323,6 +331,7 @@ public:
    queue_family_resources(util::allocator allocator, layer::device_private_data &device)
       : m_command_pool(VK_NULL_HANDLE)
       , m_command_buffer(allocator)
+      , m_fence(allocator)
       , m_query_pool(VK_NULL_HANDLE)
       , m_allocator(allocator)
       , m_device(device)
@@ -331,25 +340,25 @@ public:
 
    ~queue_family_resources()
    {
-      if (m_command_pool != VK_NULL_HANDLE)
-      {
-         m_device.disp.FreeCommandBuffers(m_device.device, m_command_pool,
-                                          static_cast<uint32_t>(m_command_buffer.size()), m_command_buffer.data());
-
-         m_device.disp.DestroyCommandPool(m_device.device, m_command_pool, m_allocator.get_original_callbacks());
-         m_command_pool = VK_NULL_HANDLE;
-      }
-      if (m_query_pool != VK_NULL_HANDLE)
-      {
-         m_device.disp.DestroyQueryPool(m_device.device, m_query_pool, m_allocator.get_original_callbacks());
-         m_query_pool = VK_NULL_HANDLE;
-      }
+      destroy();
    }
 
-   VkResult init(uint32_t queue_family_index, uint32_t num_images)
+   VkResult init(uint32_t queue_family_index, uint32_t query_count)
    {
-      /* Resize the command buffer to the number of images. */
-      if (!m_command_buffer.try_resize(num_images))
+      if (query_count == static_cast<uint32_t>(m_command_buffer.size()))
+      {
+         return VK_SUCCESS;
+      }
+
+      reset();
+
+      if (query_count == 0)
+      {
+         return VK_SUCCESS;
+      }
+
+      /* Resize the command buffer to the number of query slots. */
+      if (!m_command_buffer.try_resize(query_count))
       {
          return VK_ERROR_OUT_OF_HOST_MEMORY;
       }
@@ -357,12 +366,20 @@ public:
       {
          command_buffer = VK_NULL_HANDLE;
       }
+      if (!m_fence.try_resize(query_count))
+      {
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+      }
+      for (auto &fence : m_fence)
+      {
+         fence = VK_NULL_HANDLE;
+      }
       /* Allocate the command pool and query pool. */
       VkQueryPoolCreateInfo query_pool_info = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
                                                 nullptr,
                                                 VK_QUERY_POOL_CREATE_RESET_BIT_KHR,
                                                 VK_QUERY_TYPE_TIMESTAMP,
-                                                num_images,
+                                                query_count,
                                                 0 };
       TRY_LOG_CALL(m_device.disp.CreateQueryPool(m_device.device, &query_pool_info,
                                                  m_allocator.get_original_callbacks(), &m_query_pool));
@@ -372,17 +389,43 @@ public:
                                                    m_allocator.get_original_callbacks(), &m_command_pool));
       /* Allocate and write the command buffer. */
       VkCommandBufferAllocateInfo command_buffer_info = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr,
-                                                          m_command_pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, num_images };
+                                                          m_command_pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                                                          query_count };
       TRY_LOG_CALL(
          m_device.disp.AllocateCommandBuffers(m_device.device, &command_buffer_info, m_command_buffer.data()));
       VkCommandBufferBeginInfo begin_info = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, 0, nullptr };
-      for (uint32_t image_index = 0; image_index < num_images; image_index++)
+      for (uint32_t query_slot = 0; query_slot < query_count; query_slot++)
       {
-         TRY_LOG_CALL(m_device.disp.BeginCommandBuffer(m_command_buffer[image_index], &begin_info));
-         m_device.disp.CmdResetQueryPool(m_command_buffer[image_index], m_query_pool, image_index, 1u);
-         m_device.disp.CmdWriteTimestamp(m_command_buffer[image_index], VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-                                         m_query_pool, image_index);
-         TRY_LOG_CALL(m_device.disp.EndCommandBuffer(m_command_buffer[image_index]));
+         TRY_LOG_CALL(m_device.disp.BeginCommandBuffer(m_command_buffer[query_slot], &begin_info));
+         m_device.disp.CmdResetQueryPool(m_command_buffer[query_slot], m_query_pool, query_slot, 1u);
+         m_device.disp.CmdWriteTimestamp(m_command_buffer[query_slot], VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                                         m_query_pool, query_slot);
+         TRY_LOG_CALL(m_device.disp.EndCommandBuffer(m_command_buffer[query_slot]));
+      }
+
+      VkFenceCreateInfo fence_info = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, VK_FENCE_CREATE_SIGNALED_BIT };
+      for (auto &fence : m_fence)
+      {
+         TRY_LOG_CALL(
+            m_device.disp.CreateFence(m_device.device, &fence_info, m_allocator.get_original_callbacks(), &fence));
+      }
+
+      return VK_SUCCESS;
+   }
+
+   uint32_t get_query_count() const
+   {
+      return static_cast<uint32_t>(m_command_buffer.size());
+   }
+
+   VkResult wait_for_pending_submissions()
+   {
+      for (auto fence : m_fence)
+      {
+         if (fence != VK_NULL_HANDLE)
+         {
+            TRY_LOG_CALL(m_device.disp.WaitForFences(m_device.device, 1u, &fence, VK_TRUE, UINT64_MAX));
+         }
       }
 
       return VK_SUCCESS;
@@ -399,11 +442,48 @@ public:
    util::vector<VkCommandBuffer> m_command_buffer;
 
    /**
+    * @brief Fences for queue-end timing submissions.
+    */
+   util::vector<VkFence> m_fence;
+
+   /**
     * @brief Query pool to allocate for present stage timing queries.
     */
    VkQueryPool m_query_pool;
 
 private:
+   void destroy()
+   {
+      if (m_command_pool != VK_NULL_HANDLE)
+      {
+         m_device.disp.FreeCommandBuffers(m_device.device, m_command_pool,
+                                          static_cast<uint32_t>(m_command_buffer.size()), m_command_buffer.data());
+
+         m_device.disp.DestroyCommandPool(m_device.device, m_command_pool, m_allocator.get_original_callbacks());
+         m_command_pool = VK_NULL_HANDLE;
+      }
+      if (m_query_pool != VK_NULL_HANDLE)
+      {
+         m_device.disp.DestroyQueryPool(m_device.device, m_query_pool, m_allocator.get_original_callbacks());
+         m_query_pool = VK_NULL_HANDLE;
+      }
+      for (auto fence : m_fence)
+      {
+         if (fence != VK_NULL_HANDLE)
+         {
+            m_device.disp.DestroyFence(m_device.device, fence, m_allocator.get_original_callbacks());
+         }
+      }
+      m_command_buffer.clear();
+      m_fence.clear();
+   }
+
+   void reset()
+   {
+      (void)wait_for_pending_submissions();
+      destroy();
+   }
+
    util::allocator m_allocator;
    layer::device_private_data &m_device;
 };
@@ -667,13 +747,6 @@ private:
    util::vector<swapchain_presentation_entry> m_queue;
 
    /**
-    * @brief Stores the device timestamp recorded from the previous
-    * VK_PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT_EXT stage for each image
-    * index of the swapchain.
-    */
-   util::vector<uint64_t> m_device_timestamp_cached;
-
-   /**
     * @brief Mutex guarding the internal presentation-timing queue.
     *
     * Public methods lock this mutex before accessing the queue.
@@ -713,11 +786,19 @@ private:
     * @param device      The device private data.
     * @param queue       The Vulkan queue used to submit synchronization commands.
     * @param image_index The index of the image in the swapchain.
+    * @param query_slot  The query slot used for this presentation entry.
     *
     * @return VK_SUCCESS when the submission is successful and error otherwise.
     */
-   VkResult queue_submit_queue_end_timing(const layer::device_private_data &device, VkQueue queue,
-                                          uint32_t image_index);
+   VkResult queue_submit_queue_end_timing(const layer::device_private_data &device, VkQueue queue, uint32_t image_index,
+                                          uint32_t query_slot);
+
+   /**
+    * @brief Find an available query slot for a queue-end timing entry.
+    *
+    * @return Query slot index if one is available, std::nullopt otherwise.
+    */
+   std::optional<uint32_t> find_available_queue_end_query_slot();
 
    /**
     * @brief Initialize the present timing extension.
