@@ -41,6 +41,7 @@
 #include <cassert>
 #include <variant>
 #include <cmath>
+#include <utility>
 
 #include <layer/private_data.hpp>
 #include <layer/present_timing_api.hpp>
@@ -350,8 +351,6 @@ public:
          return VK_SUCCESS;
       }
 
-      reset();
-
       if (query_count == 0)
       {
          return VK_SUCCESS;
@@ -365,14 +364,6 @@ public:
       for (auto &command_buffer : m_command_buffer)
       {
          command_buffer = VK_NULL_HANDLE;
-      }
-      if (!m_fence.try_resize(query_count))
-      {
-         return VK_ERROR_OUT_OF_HOST_MEMORY;
-      }
-      for (auto &fence : m_fence)
-      {
-         fence = VK_NULL_HANDLE;
       }
       /* Allocate the command pool and query pool. */
       VkQueryPoolCreateInfo query_pool_info = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
@@ -404,12 +395,35 @@ public:
       }
 
       VkFenceCreateInfo fence_info = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, VK_FENCE_CREATE_SIGNALED_BIT };
+      if (!m_fence.try_resize(query_count))
+      {
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+      }
+      for (auto &fence : m_fence)
+      {
+         fence = VK_NULL_HANDLE;
+      }
       for (auto &fence : m_fence)
       {
          TRY_LOG_CALL(
             m_device.disp.CreateFence(m_device.device, &fence_info, m_allocator.get_original_callbacks(), &fence));
       }
 
+      return VK_SUCCESS;
+   }
+
+   VkResult ensure_query_capacity(uint32_t queue_family_index, uint32_t query_count)
+   {
+      if (query_count <= get_query_count())
+      {
+         return VK_SUCCESS;
+      }
+
+      queue_family_resources replacement(m_allocator, m_device);
+      TRY_LOG_CALL(replacement.init(queue_family_index, query_count));
+      TRY_LOG_CALL(wait_for_pending_submissions());
+
+      swap(replacement);
       return VK_SUCCESS;
    }
 
@@ -452,6 +466,14 @@ public:
    VkQueryPool m_query_pool;
 
 private:
+   void swap(queue_family_resources &other)
+   {
+      std::swap(m_command_pool, other.m_command_pool);
+      m_command_buffer.swap(other.m_command_buffer);
+      m_fence.swap(other.m_fence);
+      std::swap(m_query_pool, other.m_query_pool);
+   }
+
    void destroy()
    {
       if (m_command_pool != VK_NULL_HANDLE)
@@ -476,12 +498,6 @@ private:
       }
       m_command_buffer.clear();
       m_fence.clear();
-   }
-
-   void reset()
-   {
-      (void)wait_for_pending_submissions();
-      destroy();
    }
 
    util::allocator m_allocator;
@@ -818,9 +834,9 @@ private:
     *
     * @brief Search for a pending presentation entry and access its timing info.
     *
-    * For an image index, there can only be one entry in the queue with pending stages.
-    * This does not take a present ID because zero is a valid, nonunique value and thus cannot uniquely identify an
-    * entry.
+    * There may be multiple entries with the same image index in the queue.
+    * This returns the first matching pending entry, and does not take a present ID because zero is a valid,
+    * nonunique value and thus cannot uniquely identify an entry.
     *
     * @param image_index The index of the image in the present queue.
     * @param stage The present stage to get the entry for.
@@ -834,9 +850,9 @@ private:
     *
     * @brief Search for a pending presentation entry.
     *
-    * For an image index, there can only be one entry in the queue with pending stages.
-    * This does not take a present ID because zero is a valid, nonunique value and thus cannot uniquely identify an
-    * entry.
+    * There may be multiple entries with the same image index in the queue.
+    * This returns the first matching pending entry, and does not take a present ID because zero is a valid,
+    * nonunique value and thus cannot uniquely identify an entry.
     *
     * @param image_index The index of the image in the present queue.
     * @param stage The present stage to get the entry for.

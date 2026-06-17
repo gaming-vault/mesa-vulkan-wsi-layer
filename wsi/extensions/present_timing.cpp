@@ -27,6 +27,7 @@
  *
  * @brief Contains the implentation for the VK_EXT_present_timing extension.
  */
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <wsi/swapchain_base.hpp>
@@ -69,6 +70,8 @@ wsi_ext_present_timing::wsi_ext_present_timing(const util::allocator &allocator,
 
 wsi_ext_present_timing::~wsi_ext_present_timing()
 {
+   (void)m_queue_family_resources.wait_for_pending_submissions();
+
    for (const auto &semaphore : m_present_semaphore)
    {
       if (semaphore != VK_NULL_HANDLE)
@@ -214,8 +217,8 @@ VkResult wsi_ext_present_timing::present_timing_queue_set_size(size_t queue_size
       {
          return VK_NOT_READY;
       }
-      TRY_LOG_CALL(
-         m_queue_family_resources.init(m_device.get_best_queue_family_index(), static_cast<uint32_t>(queue_size)));
+      TRY_LOG_CALL(m_queue_family_resources.ensure_query_capacity(m_device.get_best_queue_family_index(),
+                                                                  static_cast<uint32_t>(queue_size)));
    }
 
    /* A  vector is reserved with the updated size and the outstanding entries
@@ -282,19 +285,11 @@ std::optional<uint32_t> wsi_ext_present_timing::find_available_queue_end_query_s
 {
    for (uint32_t query_slot = 0; query_slot < m_queue_family_resources.get_query_count(); query_slot++)
    {
-      bool used = false;
-
-      for (auto &slot : m_queue)
-      {
-         if (slot.m_queue_end_query_slot == query_slot &&
-             slot.is_pending(VK_PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT_EXT))
-         {
-            used = true;
-            break;
-         }
-      }
-
-      if (!used)
+      auto query_slot_entry = std::find_if(m_queue.begin(), m_queue.end(), [query_slot](auto &slot) {
+         return slot.m_queue_end_query_slot == query_slot &&
+                slot.is_pending(VK_PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT_EXT);
+      });
+      if (query_slot_entry == m_queue.end())
       {
          return query_slot;
       }
