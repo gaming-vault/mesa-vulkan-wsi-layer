@@ -668,7 +668,7 @@ bool device_private_data::layer_owns_all_swapchains(const VkSwapchainKHR *swapch
 
    for (uint32_t i = 0; i < swapchain_count; i++)
    {
-      if (!swapchains.contains(swapchain[i]))
+      if (swapchains.find(swapchain[i]) == swapchains.end())
       {
          return false;
       }
