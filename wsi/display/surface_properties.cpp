@@ -160,10 +160,6 @@ VkResult surface_properties::get_surface_formats(VkPhysicalDevice physical_devic
          VkResult res = format_properties.check_device_support(physical_device, format_info);
          if (VK_SUCCESS == res)
          {
-            if (instance_data.has_image_compression_support(physical_device))
-            {
-               format_properties.add_device_compression_support(physical_device, format_info);
-            }
             if (!formats.try_push_back(format_properties))
             {
                return VK_ERROR_OUT_OF_HOST_MEMORY;
