@@ -35,6 +35,69 @@ namespace wsi
 namespace display
 {
 
+static VkResult query_modifier_support(VkPhysicalDevice physical_device, surface_format_properties &format_properties,
+                                       const util::drm::drm_format_pair &drm_format, bool add_compression,
+                                       bool &is_supported)
+{
+   is_supported = false;
+
+   VkPhysicalDeviceExternalImageFormatInfoKHR external_info = {};
+   external_info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO_KHR;
+   external_info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+
+   VkPhysicalDeviceImageDrmFormatModifierInfoEXT drm_mod_info = {};
+   drm_mod_info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT;
+   drm_mod_info.pNext = &external_info;
+   drm_mod_info.drmFormatModifier = drm_format.modifier;
+   drm_mod_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+   VkPhysicalDeviceImageFormatInfo2KHR image_info = {};
+   image_info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2_KHR;
+   image_info.pNext = &drm_mod_info;
+   image_info.format = format_properties.m_surface_format.format;
+   image_info.type = VK_IMAGE_TYPE_2D;
+   image_info.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+   image_info.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+
+   VkImageCompressionControlEXT compression_control = {};
+   if (add_compression)
+   {
+      compression_control.sType = VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT;
+      compression_control.pNext = &drm_mod_info;
+      compression_control.flags = VK_IMAGE_COMPRESSION_FIXED_RATE_DEFAULT_EXT;
+      image_info.pNext = &compression_control;
+   }
+
+   VkExternalImageFormatPropertiesKHR external_props = {};
+   external_props.sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES_KHR;
+
+   VkImageFormatProperties2KHR image_props = {};
+   image_props.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2_KHR;
+   image_props.pNext = &external_props;
+
+   auto &instance_data = layer::instance_private_data::get(physical_device);
+   VkResult res =
+      instance_data.disp.GetPhysicalDeviceImageFormatProperties2KHR(physical_device, &image_info, &image_props);
+   if (res == VK_ERROR_FORMAT_NOT_SUPPORTED)
+   {
+      return VK_SUCCESS;
+   }
+   if (res != VK_SUCCESS)
+   {
+      return res;
+   }
+
+   is_supported = true;
+   if (add_compression)
+   {
+      /* add_device_compression_support inserts its own compression control structure. */
+      image_info.pNext = &drm_mod_info;
+      return format_properties.add_device_compression_support(physical_device, image_info);
+   }
+
+   return VK_SUCCESS;
+}
+
 void surface_properties::populate_present_mode_compatibilities()
 {
    std::array<present_mode_compatibility, 1> compatible_present_modes_list = { present_mode_compatibility{
@@ -132,6 +195,7 @@ VkResult surface_properties::get_surface_formats(VkPhysicalDevice physical_devic
    util::allocator allocator{ instance_data.get_allocator(), VK_SYSTEM_ALLOCATION_SCOPE_COMMAND };
    util::vector<surface_format_properties> formats{ allocator };
 
+   /* First identify each VkFormat supported by at least one Display modifier. */
    for (const auto &drm_format : *display_formats)
    {
       /* Certain 8-bit UNORM formats can be interpreted as both UNORM and sRGB by Vulkan, so expose both formats.
@@ -150,23 +214,42 @@ VkResult surface_properties::get_surface_formats(VkPhysicalDevice physical_devic
          }
 
          surface_format_properties format_properties{ vk_format };
-         VkPhysicalDeviceImageFormatInfo2KHR format_info = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2_KHR,
-                                                             nullptr,
-                                                             vk_format,
-                                                             VK_IMAGE_TYPE_2D,
-                                                             VK_IMAGE_TILING_OPTIMAL,
-                                                             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
-                                                             0 };
-         VkResult res = format_properties.check_device_support(physical_device, format_info);
-         if (VK_SUCCESS == res)
+         bool is_supported = false;
+         TRY(query_modifier_support(physical_device, format_properties, drm_format, false, is_supported));
+         if (!is_supported)
          {
-            if (instance_data.has_image_compression_support(physical_device))
+            continue;
+         }
+
+         if (!formats.try_push_back(format_properties))
+         {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+         }
+      }
+   }
+
+   if (instance_data.has_image_compression_support(physical_device))
+   {
+      /* Revisit every modifier to accumulate compression support. This cannot be folded into the format-discovery
+       * pass because formats are deduplicated there and modifier ordering is not guaranteed.
+       */
+      for (const auto &drm_format : *display_formats)
+      {
+         const std::array vk_formats = { util::drm::drm_to_vk_format(drm_format.fourcc),
+                                         util::drm::drm_to_vk_srgb_format(drm_format.fourcc) };
+         for (const auto vk_format : vk_formats)
+         {
+            auto format_it = std::find_if(formats.begin(), formats.end(), [vk_format](const auto &props) {
+               return props.m_surface_format.format == vk_format;
+            });
+            if (format_it != formats.end())
             {
-               format_properties.add_device_compression_support(physical_device, format_info);
-            }
-            if (!formats.try_push_back(format_properties))
-            {
-               return VK_ERROR_OUT_OF_HOST_MEMORY;
+               bool is_supported = false;
+               TRY(query_modifier_support(physical_device, *format_it, drm_format, true, is_supported));
+               if (!is_supported)
+               {
+                  continue;
+               }
             }
          }
       }

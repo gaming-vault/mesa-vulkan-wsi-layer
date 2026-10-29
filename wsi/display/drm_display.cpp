@@ -73,7 +73,8 @@ drm_display::~drm_display()
  *
  * @return An integer < 0 on failure, otherwise a valid CRTC id.
  */
-static int find_compatible_crtc(int fd, drm_resources_owner &resources, drm_connector_owner &connector)
+static int find_compatible_crtc(int fd, const drm_resources_owner &resources, const drm_connector_owner &connector,
+                                uint32_t &crtc_index)
 {
    assert(resources);
    assert(connector);
@@ -99,6 +100,7 @@ static int find_compatible_crtc(int fd, drm_resources_owner &resources, drm_conn
 
          /* Make the assumption that only one connector will be in use at a time so there is no
           * need to check that any other connectors are being driven by this CRTC. */
+         crtc_index = static_cast<uint32_t>(j);
          return static_cast<int>(resources->crtcs[j]);
       }
    }
@@ -109,13 +111,18 @@ static int find_compatible_crtc(int fd, drm_resources_owner &resources, drm_conn
 }
 
 static bool find_primary_plane(const util::fd_owner &drm_fd, const drm_plane_resources_owner &plane_res,
-                               drm_plane_owner &primary_plane, uint32_t &primary_plane_index)
+                               uint32_t crtc_index, drm_plane_owner &primary_plane, uint32_t &primary_plane_index)
 {
    for (uint32_t i = 0; i < plane_res->count_planes; i++)
    {
       drm_plane_owner temp_plane{ drmModeGetPlane(drm_fd.get(), plane_res->planes[i]) };
       if (temp_plane != nullptr)
       {
+         if (!(temp_plane->possible_crtcs & (1u << crtc_index)))
+         {
+            continue;
+         }
+
          drm_object_properties_owner props{ drmModeObjectGetProperties(drm_fd.get(), plane_res->planes[i],
                                                                        DRM_MODE_OBJECT_PLANE) };
          if (props == nullptr)
@@ -233,12 +240,13 @@ std::optional<drm_display> drm_display::make_display(const util::allocator &allo
 
    drm_connector_owner connector{ nullptr };
    int crtc_id = -1;
+   uint32_t crtc_index = std::numeric_limits<uint32_t>::max();
    for (int i = 0; i < resources->count_connectors; ++i)
    {
       drm_connector_owner temp_connector{ drmModeGetConnector(drm_fd.get(), resources->connectors[i]) };
       if (temp_connector != nullptr && temp_connector->connection == DRM_MODE_CONNECTED)
       {
-         crtc_id = find_compatible_crtc(drm_fd.get(), resources, temp_connector);
+         crtc_id = find_compatible_crtc(drm_fd.get(), resources, temp_connector, crtc_index);
          if (crtc_id >= 0)
          {
             connector = std::move(temp_connector);
@@ -300,7 +308,8 @@ std::optional<drm_display> drm_display::make_display(const util::allocator &allo
    uint32_t primary_plane_index = std::numeric_limits<uint32_t>::max();
    drm_plane_owner primary_plane{ nullptr };
 
-   if (!find_primary_plane(drm_fd, plane_res, primary_plane, primary_plane_index))
+   assert(crtc_index != std::numeric_limits<uint32_t>::max());
+   if (!find_primary_plane(drm_fd, plane_res, crtc_index, primary_plane, primary_plane_index))
    {
       WSI_LOG_ERROR("Failed to find primary plane for display.");
       return std::nullopt;
